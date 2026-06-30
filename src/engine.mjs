@@ -99,6 +99,146 @@ const MUSIC_SENSITIVE_KEYS = new Set([
   "location",
 ]);
 
+// --- Sensitivity Tiering & Boundary Rules for Ingestion Signals (#171) ---
+//
+// Strict input filters that stop apps from polluting profiles with sensitive
+// raw data during contribution. Every ingestion field is assigned a sensitivity
+// tier; fields that land on the `restricted` tier have their raw value dropped
+// during normalization. A field is restricted when the schema designates it so,
+// or when it matches a default boundary rule (raw coordinates / financial
+// quantities). The schema always wins, so it can also explicitly lower a
+// boundary-flagged field back to `public` to allow it through.
+
+export const SENSITIVITY_TIERS = Object.freeze({
+  PUBLIC: "public", // safe to ingest as-is
+  INTERNAL: "internal", // retained but flagged for review
+  RESTRICTED: "restricted", // raw value dropped during normalization
+});
+
+const SENSITIVITY_TIER_RANK = Object.freeze({ public: 0, internal: 1, restricted: 2 });
+
+// Default boundary rules: key-name patterns that classify an ingestion field as
+// restricted. Each rule only fires when the value is a "raw quantity" (a number
+// or numeric-looking string) so descriptive fields (e.g. balance: "healthy")
+// are left untouched.
+const INGESTION_BOUNDARY_RULES = Object.freeze([
+  {
+    reason: "raw_coordinates",
+    test: (key) => /(^|[._-])(lat|lng|lon|latitude|longitude|geo|gps|coord|coords|coordinate|coordinates)([._-]|$)/i.test(key),
+  },
+  {
+    reason: "financial_quantity",
+    test: (key) => /(^|[._-])(salary|income|net_?worth|networth|balance|account_?balance|bank_?balance|wage|wages)([._-]|$)/i.test(key),
+  },
+]);
+
+function normalizeTier(tier) {
+  const value = String(tier || "").toLowerCase().trim();
+  return SENSITIVITY_TIER_RANK[value] !== undefined ? value : null;
+}
+
+// Normalize the many accepted schema shapes into a field -> tier map.
+// Accepts: a Set/array of restricted field names, `{ restricted_fields,
+// internal_fields, public_fields }`, or `{ fields: { name: { sensitivity } } }`.
+function resolveSchemaRestrictions(schema) {
+  if (schema instanceof Map) return schema;
+  const explicit = new Map();
+  if (!schema) return explicit;
+  const add = (name, tier) => {
+    const key = String(name || "").trim().toLowerCase();
+    const normalized = normalizeTier(tier);
+    if (key && normalized) explicit.set(key, normalized);
+  };
+  if (schema instanceof Set || Array.isArray(schema)) {
+    for (const field of schema) add(field, SENSITIVITY_TIERS.RESTRICTED);
+    return explicit;
+  }
+  if (Array.isArray(schema.restricted_fields)) {
+    for (const field of schema.restricted_fields) add(field, SENSITIVITY_TIERS.RESTRICTED);
+  }
+  if (Array.isArray(schema.internal_fields)) {
+    for (const field of schema.internal_fields) add(field, SENSITIVITY_TIERS.INTERNAL);
+  }
+  if (Array.isArray(schema.public_fields)) {
+    for (const field of schema.public_fields) add(field, SENSITIVITY_TIERS.PUBLIC);
+  }
+  if (schema.fields && typeof schema.fields === "object") {
+    for (const [name, spec] of Object.entries(schema.fields)) {
+      add(name, typeof spec === "string" ? spec : spec?.sensitivity ?? spec?.tier);
+    }
+  }
+  return explicit;
+}
+
+function isRawQuantity(value) {
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    // currency-ish amounts ($1,200.50) or bare/degree coordinates (-2.35, 48.85°N)
+    return /^[-+]?\$?\d[\d,]*(\.\d+)?$/.test(trimmed) || /^[-+]?\d+(\.\d+)?\s*°?\s*[nsewNSEW]?$/.test(trimmed);
+  }
+  return false;
+}
+
+/**
+ * Classify a single ingestion field into a sensitivity tier. Schema designation
+ * takes precedence over the default boundary rules; boundary rules only apply to
+ * raw quantities so descriptive values are never dropped by default.
+ *
+ * @param {string} key - field name
+ * @param {*} value - field value
+ * @param {Map|Set|Array|object|null} [schema] - sensitivity schema (any accepted shape)
+ * @returns {{ tier: string, reason: string }}
+ */
+export function classifyFieldSensitivity(key, value, schema = null) {
+  const explicit = resolveSchemaRestrictions(schema);
+  const designated = explicit.get(String(key).toLowerCase());
+  if (designated) {
+    return { tier: designated, reason: designated === SENSITIVITY_TIERS.RESTRICTED ? "schema_restricted" : `schema_${designated}` };
+  }
+  for (const rule of INGESTION_BOUNDARY_RULES) {
+    if (rule.test(key) && isRawQuantity(value)) {
+      return { tier: SENSITIVITY_TIERS.RESTRICTED, reason: rule.reason };
+    }
+  }
+  return { tier: SENSITIVITY_TIERS.PUBLIC, reason: "default_public" };
+}
+
+function filterBySensitivity(value, prefix, explicit, dropped) {
+  if (Array.isArray(value)) {
+    return value.map((item, index) => filterBySensitivity(item, `${prefix}[${index}]`, explicit, dropped));
+  }
+  if (value && typeof value === "object") {
+    const output = {};
+    for (const [key, item] of Object.entries(value)) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      const { tier, reason } = classifyFieldSensitivity(key, item, explicit);
+      if (tier === SENSITIVITY_TIERS.RESTRICTED) {
+        dropped.push({ path, field: key, tier, reason });
+        continue; // drop the raw value entirely
+      }
+      output[key] = filterBySensitivity(item, path, explicit, dropped);
+    }
+    return output;
+  }
+  return value;
+}
+
+/**
+ * Apply sensitivity boundary rules to an ingestion payload, dropping every field
+ * that resolves to the `restricted` tier. Pure: the input is not mutated.
+ *
+ * @param {*} value - the payload to filter
+ * @param {{ schema?: any, restrictedFields?: any, restricted_fields?: any }} [options]
+ * @returns {{ value: *, dropped: Array<{ path: string, field: string, tier: string, reason: string }> }}
+ */
+export function applySensitivityBoundaries(value, options = {}) {
+  const explicit = resolveSchemaRestrictions(options.schema ?? options.restrictedFields ?? options.restricted_fields ?? null);
+  const dropped = [];
+  return { value: filterBySensitivity(value, "", explicit, dropped), dropped };
+}
+
 const COGNITIVE_DIMENSIONS = {
   action: [
     "apply",
@@ -290,10 +430,14 @@ export function createSchemaPacket(group = [], options = {}) {
 export function shapeContextProposal(input = {}, options = {}) {
   const submission = normalizeContextInput(input)
   const category = submission.category || options.category || "general"
-  const sourceTrail = buildContextSourceTrail(submission)
+  const schema = resolveSchemaRestrictions(
+    options.schema ?? submission.schema ?? submission.sensitivity_schema ?? input.schema ?? null
+  )
+  const droppedFields = []
+  const sourceTrail = buildContextSourceTrail(submission, schema)
   const confidence = submission.kind === "raw_signal" ? 0.35 : sourceTrail.length ? 0.7 : 0.55
   const context = submission.kind === "raw_signal"
-    ? contextFromSignal(submission)
+    ? contextFromSignal(submission, schema, droppedFields)
     : sanitizeContextObject(submission.context || submission.value || {})
 
   return {
@@ -318,11 +462,15 @@ export function shapeContextProposal(input = {}, options = {}) {
 
     user_action_required: true,
     source_trail: sourceTrail,
+    ...(droppedFields.length ? { dropped_fields: droppedFields } : {}),
     guardrails: [
       "Activity is not identity.",
       "User must be able to accept, edit, reject, or delete this before it becomes memory.",
       "Do not expose raw private data by default.",
-      "Every user decision is reversible. Hidden or rejected claims retain local privacy state."
+      "Every user decision is reversible. Hidden or rejected claims retain local privacy state.",
+      ...(droppedFields.length
+        ? ["Restricted raw fields (coordinates/financial quantities) were dropped during ingestion."]
+        : [])
     ],
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString()
@@ -348,25 +496,27 @@ function normalizeContextInput(input = {}) {
   }
 }
 
-function contextFromSignal(signal = {}) {
+function contextFromSignal(signal = {}, schema = new Map(), dropped = []) {
   const eventType = String(signal.event_type || signal.type || "activity").slice(0, 80)
   const category = String(signal.category || "general").slice(0, 80)
+  const safeEvidence = sanitizeContextObject(signal.payload || signal.evidence || {})
   return {
     title: `Possible ${category} context`,
     summary: `Raw ${eventType} signal needs review before it becomes memory.`,
     signal_type: eventType,
-    evidence: sanitizeContextObject(signal.payload || signal.evidence || {}),
+    evidence: filterBySensitivity(safeEvidence, "", resolveSchemaRestrictions(schema), dropped),
     review_note: "Activity is not identity. Treat this as weak evidence until the user accepts or edits it."
   }
 }
 
-function buildContextSourceTrail(input = {}) {
+function buildContextSourceTrail(input = {}, schema = new Map()) {
   if (Array.isArray(input.source_trail)) return input.source_trail.slice(0, 20).map(sanitizeContextObject)
   if (input.kind === "raw_signal") {
+    const safeEvidence = sanitizeContextObject(input.payload || input.evidence || {})
     return [{
       type: "raw_signal",
       event_type: String(input.event_type || input.type || "activity").slice(0, 80),
-      evidence: sanitizeContextObject(input.payload || input.evidence || {})
+      evidence: filterBySensitivity(safeEvidence, "", resolveSchemaRestrictions(schema), [])
     }]
   }
   if (input.evidence) return [{ type: "app_evidence", evidence: sanitizeContextValue(input.evidence) }]
