@@ -260,6 +260,190 @@ export function createContextMatcher(options = {}) {
   return new LocalContextMatcher(options)
 }
 
+// --- Contradiction Resolution for Overlapping Claim Classes ---
+//
+// Resolves conflicts when a short-term Intent contradicts a long-term Habit or
+// Preference on the same overlapping key (e.g. an Intent "booking a hotel in
+// Paris" against a Habit "normally travels to Tokyo").
+//
+// The guiding rule from the protocol backlog: prioritize the Intent for the
+// duration of the active task WITHOUT overwriting the long-term claim. We never
+// mutate the input claims; instead we return a "resolution tree" per overlap
+// key describing which claim is active, which are temporarily overridden, and
+// when each override lapses. Once the Intent expires the long-term claim
+// transparently reactivates because its value was never destroyed.
+
+export const CLAIM_CLASSES = Object.freeze({
+  INTENT: "intent", // short-term, typically time-bounded
+  PREFERENCE: "preference", // long-term, explicitly stated
+  HABIT: "habit", // long-term, behaviourally observed
+})
+
+// Higher wins. An active Intent outranks a Preference, which outranks a Habit.
+const CLAIM_CLASS_PRIORITY = Object.freeze({
+  [CLAIM_CLASSES.INTENT]: 3,
+  [CLAIM_CLASSES.PREFERENCE]: 2,
+  [CLAIM_CLASSES.HABIT]: 1,
+})
+
+function claimClassOf(claim = {}) {
+  const raw = String(claim.class ?? claim.claim_class ?? claim.type ?? "").toLowerCase().trim()
+  if (raw === CLAIM_CLASSES.INTENT) return CLAIM_CLASSES.INTENT
+  if (raw === CLAIM_CLASSES.PREFERENCE) return CLAIM_CLASSES.PREFERENCE
+  if (raw === CLAIM_CLASSES.HABIT) return CLAIM_CLASSES.HABIT
+  // Heuristic fallback: a claim carrying an expiry behaves like a short-term Intent.
+  if (claim.expires_at || claim.valid_until || claim.task_duration) return CLAIM_CLASSES.INTENT
+  return CLAIM_CLASSES.HABIT
+}
+
+function overlapKeyOf(claim = {}) {
+  return String(claim.field_path ?? claim.key ?? claim.path ?? claim.claim_class ?? "").trim()
+}
+
+function claimPriority(claim) {
+  return CLAIM_CLASS_PRIORITY[claimClassOf(claim)] ?? 0
+}
+
+function expiryOf(claim = {}) {
+  const raw = claim.expires_at ?? claim.valid_until ?? null
+  if (!raw) return null
+  const ts = new Date(raw)
+  return Number.isNaN(ts.getTime()) ? null : ts
+}
+
+function isActiveAt(claim, now) {
+  const expiry = expiryOf(claim)
+  if (!expiry) return true // no expiry => long-lived / always eligible
+  return expiry.getTime() > now.getTime()
+}
+
+function claimValue(claim = {}) {
+  return claim.value ?? claim.summary ?? null
+}
+
+function normalizedValue(claim = {}) {
+  return normalize(claimValue(claim) ?? "")
+}
+
+function observedAt(claim = {}) {
+  const ts = new Date(claim.observed_at ?? claim.updated_at ?? claim.created_at ?? 0).getTime()
+  return Number.isNaN(ts) ? 0 : ts
+}
+
+// Deterministic ranking: priority desc, then later-expiring, then most recently
+// observed, then by value for a stable tie-break.
+function rankClaims(left, right) {
+  const byPriority = claimPriority(right) - claimPriority(left)
+  if (byPriority) return byPriority
+  const leftExpiry = expiryOf(left)?.getTime() ?? Infinity
+  const rightExpiry = expiryOf(right)?.getTime() ?? Infinity
+  if (leftExpiry !== rightExpiry) return rightExpiry - leftExpiry
+  const byObserved = observedAt(right) - observedAt(left)
+  if (byObserved) return byObserved
+  return normalizedValue(left).localeCompare(normalizedValue(right))
+}
+
+function describeResolution(key, winner, nodes, contradiction) {
+  if (!winner) return `No active claim for "${key}".`
+  const winnerClass = claimClassOf(winner)
+  if (!contradiction) return `Single coherent ${winnerClass} value for "${key}".`
+  const overridden = nodes.filter((node) => node.overridden)
+  if (!overridden.length) return `${winnerClass} selected for "${key}".`
+  const others = [...new Set(overridden.map((node) => node.claim_class))].join(", ")
+  const until = expiryOf(winner)?.toISOString() ?? "task end"
+  return `${winnerClass} overrides ${others} for "${key}" until ${until}; long-term claim(s) preserved.`
+}
+
+function buildResolutionTree(key, members, now) {
+  // Only non-expired claims may win the slot; expired Intents fall away so the
+  // long-term claim underneath reactivates on its own.
+  const activeMembers = members.filter((claim) => isActiveAt(claim, now))
+  const distinctValues = new Set(activeMembers.map(normalizedValue))
+  const contradiction = distinctValues.size > 1
+
+  const winner = [...activeMembers].sort(rankClaims)[0] ?? null
+  const winnerExpiry = winner ? (expiryOf(winner)?.toISOString() ?? null) : null
+
+  const nodes = members.map((claim) => {
+    const expired = !isActiveAt(claim, now)
+    const isWinner = winner != null && claim === winner
+    const overridden = !expired && !isWinner && contradiction
+    return {
+      claim, // original object, never mutated
+      claim_class: claimClassOf(claim),
+      value: claimValue(claim),
+      active: !expired && isWinner,
+      expired,
+      overridden,
+      // The long-term claim is suppressed only until the winning Intent lapses.
+      override_expires_at: overridden ? winnerExpiry : null,
+      preserved: overridden, // value retained for transparent reactivation
+    }
+  })
+
+  return {
+    key,
+    contradiction,
+    active_claim: winner,
+    active_class: winner ? claimClassOf(winner) : null,
+    active_value: winner ? claimValue(winner) : null,
+    override_expires_at: contradiction ? winnerExpiry : null,
+    resolution: describeResolution(key, winner, nodes, contradiction),
+    nodes,
+  }
+}
+
+/**
+ * Group overlapping claims by key and resolve contradictions into per-key
+ * resolution trees. Pure and deterministic; input claims are never mutated.
+ *
+ * @param {Array<object>} claims - claims with at least an overlap key
+ *   (`field_path` | `key` | `path`) and a `class` of intent/preference/habit.
+ * @param {{ now?: string|number|Date }} [options] - evaluation instant; defaults
+ *   to the current time. Pass an explicit value for deterministic resolution.
+ * @returns {Array<object>} resolution trees, sorted by key.
+ */
+export function resolveContradictions(claims = [], options = {}) {
+  const now = options.now != null ? new Date(options.now) : new Date()
+  const list = (Array.isArray(claims) ? claims : []).filter((claim) => claim && typeof claim === "object")
+
+  const groups = new Map()
+  for (const claim of list) {
+    const key = overlapKeyOf(claim)
+    if (!key) continue
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(claim)
+  }
+
+  return [...groups.entries()]
+    .map(([key, members]) => buildResolutionTree(key, members, now))
+    .sort((left, right) => left.key.localeCompare(right.key))
+}
+
+/**
+ * Flatten resolution trees down to the claims that are effective right now:
+ * the winning claim per overlap key. Each returned claim is annotated (without
+ * mutating the source) with the overlap key, the long-term claims it currently
+ * overrides, and when that override lapses — so callers can feed a coherent,
+ * non-contradictory context set into {@link matchContextFields}.
+ *
+ * @param {Array<object>} claims - see {@link resolveContradictions}.
+ * @param {{ now?: string|number|Date }} [options]
+ * @returns {Array<object>} effective claims, one per overlap key.
+ */
+export function resolveActiveClaims(claims = [], options = {}) {
+  return resolveContradictions(claims, options)
+    .filter((tree) => tree.active_claim != null)
+    .map((tree) => ({
+      ...tree.active_claim,
+      overlap_key: tree.key,
+      override_expires_at: tree.override_expires_at,
+      overrides: tree.nodes
+        .filter((node) => node.overridden)
+        .map((node) => ({ claim_class: node.claim_class, value: node.value })),
+    }))
+}
+
 export function matchContextFields(requestedContext = [], memoryRecords = [], options = {}) {
   const threshold = Number(options.threshold ?? 0.12)
   const requestedCategory = options.requestedCategory || null; // NEW
